@@ -205,6 +205,9 @@ async function tick() {
     watching.add(ids[i]!)
     next[ids[i]!] = a.value
   })
+  // A room whose request failed keeps its last answer: back to the page's first load, PCs that came later would lose
+  // their tick, and with none left an action goes to every PC.
+  for (const id of ids) if (!next[id] && statuses.value[id]) next[id] = statuses.value[id]
   statuses.value = next
   queueThumbs(Object.values(next).flatMap((s) => s.devices))
   const failure = answers.find((a) => a.status === 'rejected') as PromiseRejectedResult | undefined
@@ -534,7 +537,9 @@ function actionable(d: ScreenDevice): boolean {
   const v = viewOf(d)
   return !!v && (v.can_lock || v.can_power || v.can_open_url)
 }
-const chosen = computed(() => shown.value.filter((d) => picked.has(d.id)))
+// Not only the shown ones: a ticked PC that "online only" hides stays ticked. Were it dropped, no tick would be left,
+// and the action would go to every PC.
+const chosen = computed(() => devices.value.filter((d) => picked.has(d.id)))
 const actionableShown = computed(() => (editing.value ? [] : shown.value.filter(actionable)))
 const allPicked = computed(() => actionableShown.value.length > 0 && actionableShown.value.every((d) => picked.has(d.id)))
 function toggleAll() {
@@ -545,13 +550,16 @@ function togglePick(id: string) {
   if (!picked.delete(id)) picked.add(id)
 }
 watch(devices, (list) => {
-  // PCs that left the shown rooms or went out of sight (online only) are no longer ticked
+  // PCs that left the shown rooms are no longer ticked
   const here = new Set(list.map((d) => d.id))
   for (const id of picked) if (!here.has(id)) picked.delete(id)
 })
 
 // ---------------------------------------------------------------- screen lock
-const lockTarget = ref<{ device: ScreenDevice | null } | null>(null) // device null: the ticked PCs, else every shown room
+type LockGroup = { room: string; ids: string[] | null } // ids null: the whole room
+// Who the open dialog locks, settled when it opens: PCs that go off or leave meanwhile must not widen it to the whole
+// room. `ticked`: the ticked PCs, none for whole rooms.
+const lockTarget = ref<{ device: ScreenDevice | null; ticked: ScreenDevice[]; groups: LockGroup[] } | null>(null)
 const lockMessage = ref('')
 const lockError = ref('')
 const lockBusy = ref(false)
@@ -580,15 +588,16 @@ function openLock(device: ScreenDevice | null) {
   skipped.value = unsupported.value = 0
   lockMessage.value = lockView.value?.lock_message ?? '' // the school's suggestion (settings)
   lockError.value = ''
-  lockTarget.value = { device }
+  const ticked = device ? [device] : [...chosen.value]
+  lockTarget.value = { device, ticked, groups: lockGroups(ticked) }
 }
 
-/** Who a lock goes to, per room (only rooms where the teacher may lock): one PC; the ticked PCs; else the whole
- *  room (ids null). */
-function lockGroups(device: ScreenDevice | null): { room: string; ids: string[] | null }[] {
-  if (device || chosen.value.length) {
+/** Who a lock goes to, per room (only rooms where the teacher may lock): these PCs, in the rooms they are in now;
+ *  none given: every shown room (ids null). */
+function lockGroups(pcs: ScreenDevice[]): LockGroup[] {
+  if (pcs.length) {
     const byRoom = new Map<string, string[]>()
-    for (const d of device ? [device] : chosen.value) {
+    for (const d of pcs) {
       const room = deviceRoom.value.get(d.id)
       if (room && views.value[room]?.can_lock) byRoom.set(room, [...(byRoom.get(room) ?? []), d.id])
     }
@@ -604,8 +613,7 @@ function showLocked(room: string, out: LockOut) {
 }
 
 /** One request per room; the answers are added up. Returns the first failure, if any. */
-async function runLock(kind: 'lock' | 'unlock', device: ScreenDevice | null): Promise<unknown> {
-  const groups = lockGroups(device)
+async function runLock(kind: 'lock' | 'unlock', groups: LockGroup[]): Promise<unknown> {
   const answers = await Promise.allSettled(
     groups.map((g) =>
       api.post<LockOut>(`/classroom/rooms/${g.room}/${kind}`, {
@@ -629,15 +637,18 @@ async function runLock(kind: 'lock' | 'unlock', device: ScreenDevice | null): Pr
 
 async function lock() {
   if (!lockTarget.value) return
+  const { ticked, groups } = lockTarget.value
+  // A PC that left meanwhile must not stop the others. All of them left: the server says so.
+  const now = ticked.length ? lockGroups(ticked) : []
   lockBusy.value = true
-  const failure = await runLock('lock', lockTarget.value.device)
+  const failure = await runLock('lock', now.length ? now : groups)
   lockBusy.value = false
   if (failure) lockError.value = errorText(failure)
   else lockTarget.value = null
 }
 
 async function unlock(device: ScreenDevice | null) {
-  const failure = await runLock('unlock', device)
+  const failure = await runLock('unlock', lockGroups(device ? [device] : chosen.value))
   if (failure) error.value = errorText(failure)
 }
 
@@ -649,13 +660,24 @@ function toggleLock(d: ScreenDevice) {
 const lockTitle = computed(() => {
   const d = lockTarget.value?.device
   if (d) return t('classroom.lock_title_one', { hostname: d.hostname })
-  if (chosen.value.length) return t('classroom.lock_title_selected', { count: chosen.value.length })
+  if (lockTarget.value?.ticked.length) return t('classroom.lock_title_selected', { count: lockTarget.value.ticked.length })
   return many.value ? t('classroom.lock_title_rooms', { count: roomRows.value.length }) : t('classroom.lock_title_room', { room: single.value?.view.name ?? '' })
 })
 
 // ---------------------------------------------------------------- power, sign out, open a link
 const powerMenu = ref<HTMLDetailsElement | null>(null)
-const action = ref<{ kind: ActionKind; targets: { roomId: string; device: ScreenDevice }[]; leftOut: number } | null>(null)
+const action = ref<{ kind: ActionKind; ids: string[] } | null>(null)
+const rightFor = (kind: ActionKind) => (kind === 'open_url' ? 'can_open_url' : 'can_power')
+/** Those of these PCs that are still in a shown room granting the right, in the room they are in now. */
+function actionTargets(kind: ActionKind, ids: Iterable<string>): { roomId: string; device: ScreenDevice }[] {
+  const wanted = new Set(ids)
+  return devices.value.flatMap((device) => {
+    const roomId = deviceRoom.value.get(device.id)
+    return wanted.has(device.id) && roomId && views.value[roomId]?.[rightFor(kind)] ? [{ roomId, device }] : []
+  })
+}
+// Settled when the dialog opens, less the PCs that left since: one of those would make the server refuse the room.
+const openTargets = computed(() => (action.value ? actionTargets(action.value.kind, action.value.ids) : []))
 const canLockAny = computed(() => roomRows.value.some((r) => r.view.can_lock))
 const canPower = computed(() => roomRows.value.some((r) => r.view.can_power))
 const canOpenUrl = computed(() => roomRows.value.some((r) => r.view.can_open_url))
@@ -663,15 +685,8 @@ const canOpenUrl = computed(() => roomRows.value.some((r) => r.view.can_open_url
 /** The dialog gets the ticked PCs (else all shown) whose room grants the right; it leaves out those whose agent can't. */
 function openAction(kind: ActionKind) {
   if (powerMenu.value) powerMenu.value.open = false
-  const right = kind === 'open_url' ? 'can_open_url' : 'can_power'
-  const targets = (chosen.value.length ? chosen.value : shown.value).flatMap((device) => {
-    const roomId = deviceRoom.value.get(device.id)
-    return roomId && views.value[roomId]?.[right] ? [{ roomId, device }] : []
-  })
-  // PCs whose agent can't do it are left out by the dialog: counted here, so the result can say so
-  const able = { shutdown: 'can_power', reboot: 'can_power', logoff: 'can_logoff', open_url: 'can_open_url' }[kind] as
-    | 'can_power' | 'can_logoff' | 'can_open_url'
-  if (targets.length) action.value = { kind, targets, leftOut: targets.filter((x) => !x.device[able]).length }
+  const targets = actionTargets(kind, (chosen.value.length ? chosen.value : shown.value).map((d) => d.id))
+  if (targets.length) action.value = { kind, ids: targets.map((x) => x.device.id) }
 }
 
 /** "Turn on": the ticked PCs (else all shown) that are off, per room. The server has a PC on the same network that is on send the packet. */
@@ -695,7 +710,10 @@ async function wake() {
 }
 
 function actionDone(out: ActionOut) {
-  const leftOut = action.value?.leftOut ?? 0
+  // PCs whose agent can't do it were left out by the dialog: counted here, so the result can say so
+  const able = { shutdown: 'can_power', reboot: 'can_power', logoff: 'can_logoff', open_url: 'can_open_url' } as const
+  const flag = action.value && able[action.value.kind]
+  const leftOut = flag ? openTargets.value.filter((x) => !x.device[flag]).length : 0
   say(t('classroom.actions.result', { ...out, unsupported: out.unsupported + leftOut }), out.sent > 0)
 }
 
@@ -1101,7 +1119,7 @@ const resetText = computed(() => (!many.value && single.value?.view.room_layout 
   </div>
   <RemoteControl v-if="controlling" :device="controlling" @close="controlling = null" />
   <RoomAllowedSites v-if="allowedOpen && single" :room-id="single.id" :room-name="single.label" @close="allowedOpen = false" />
-  <PcActionsDialog v-if="action" :kind="action.kind" :targets="action.targets" @close="action = null" @done="actionDone" />
+  <PcActionsDialog v-if="action" :kind="action.kind" :targets="openTargets" @close="action = null" @done="actionDone" />
 
   <Modal v-if="lockTarget" :title="lockTitle" @close="lockTarget = null">
     <form class="stack" @submit.prevent="lock">

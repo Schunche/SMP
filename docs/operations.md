@@ -172,7 +172,9 @@ and checked by reading them back, into `backups/scheduled/<date-time>/` in the i
 `SMP_BACKUP_KEEP_DAYS` how many days they are kept (default 14; the newest one is always kept,
 and upgrade backups are never removed). However old they look, the newest backups the interval makes
 in that time are never removed (14 with daily, 336 with hourly, 2 with weekly; at least 2): a server
-clock that jumps ahead would otherwise make every backup look old at once. The same holds on the remote. Backups of another database server are never removed
+clock that jumps ahead would otherwise make every backup look old at once. The newest backup with the domain in it is
+never removed either, so a domain controller that is down for weeks doesn't lose its last one. The same holds on the
+remote. A mistyped backup setting in `.env` stops the run with its reason, before anything is made or deleted. Backups of another database server are never removed
 either: after a rebuild, the backups you copy back into `backups/scheduled/` (or fetch from the
 remote) keep their old dates, and the new install's first scheduled run would otherwise remove
 them before you restored one. Delete those by hand once you no longer need them (the run says
@@ -542,7 +544,7 @@ On the **Monitoring** page teachers can shut down, restart or sign out a room's 
 
 **Policies → Registry values** sets values in `HKEY_LOCAL_MACHINE` on the PCs the policy is assigned to (text or number). The agent writes them as SYSTEM, so only school managers and admins (`registry.write`) can create, change or assign them.
 
-- **What is refused:** other hives than HKLM, SMP's own keys (`SOFTWARE\SMP`, the `SMPAgent`, `Tcpip` and `Tcpip6` services) and the `SAM` and `SECURITY` hives. Up to 100 values per policy.
+- **What is refused:** other hives than HKLM, SMP's own keys (`SOFTWARE\SMP`, the `SMPAgent`, `Tcpip` and `Tcpip6` services) and the `SAM` and `SECURITY` hives, and the values SMP sets itself (browser DNS, proxy, bookmark bar and site lists; the lock's `HideFastUserSwitching`). Up to 100 values per policy.
 - **Taking it back:** when the policy stops applying, or the agent is uninstalled, the old values come back (a value that did not exist is deleted), unless someone changed the value since. Keys are never deleted.
 - **One winner per PC** (highest priority, then the most specific target): lists never merge, so put all of a PC's values in one policy.
 - **No secrets:** teachers can read policies, and the audit log keeps the full value list.

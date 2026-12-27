@@ -57,7 +57,7 @@ from smp.core.context import Ctx, get_ctx, require, websocket_ctx
 from smp.core.dashboard import ONLINE_WINDOW
 from smp.core.errors import AppError
 from smp.core.events import Event
-from smp.core.models import AuditLog, Device, Room
+from smp.core.models import AuditLog, Device, DeviceStatus, Room
 from smp.core.uploads import read_limited
 from smp.modules.agent.api import _json, authenticate_agent
 from smp.modules.classroom import (
@@ -207,6 +207,11 @@ async def put_screen_state(request: Request):
     _mod(request).screens.put(device.id, state.lock, state.foreign_desktop)
 
 
+async def _purge_actions(ctx: Ctx, now: datetime) -> None:
+    """Delete the orders nobody took: not at once, or a late confirmation finds none and is taken for a repeated one."""
+    await ctx.db.execute(delete(ClassroomAction).where(ClassroomAction.expires_at < now - timedelta(minutes=10)))
+
+
 class ActionsDoneIn(BaseModel):
     ids: list[uuid.UUID] = Field(max_length=50)
 
@@ -214,11 +219,16 @@ class ActionsDoneIn(BaseModel):
 @router.post("/agent/actions/done", status_code=204, include_in_schema=False)
 async def actions_done(request: Request):
     """An agent confirms the orders it took over (before doing them, so a restart can't repeat one): they are deleted.
-    Only this PC's own."""
+    Only this PC's own. One that is over by now is refused (409): the agent then doesn't run it. An unknown one isn't,
+    as the answer to an earlier confirmation may have been lost."""
     device, body = await authenticate_agent(request)
     done = _json(body, ActionsDoneIn)
+    mine = (ClassroomAction.device_id == device.id, ClassroomAction.id.in_(done.ids))
     async with db.sessionmaker()() as s:
-        await s.execute(delete(ClassroomAction).where(ClassroomAction.device_id == device.id, ClassroomAction.id.in_(done.ids)))
+        over = (await s.execute(select(ClassroomAction.id).where(*mine, ClassroomAction.expires_at <= datetime.now(UTC)).limit(1))).first()
+        if over is not None:
+            raise AppError(status.HTTP_409_CONFLICT, "classroom.action_expired", "this order is over")
+        await s.execute(delete(ClassroomAction).where(*mine))
         await s.commit()
 
 
@@ -342,8 +352,10 @@ def _screen_device(d: Device, locked: set[uuid.UUID], controllers: dict[uuid.UUI
                         foreign_desktop=shown is not None and shown.foreign_desktop)
 
 
-def _layout_model(row: ClassroomLayout | ClassroomSetLayout) -> LayoutModel:
-    return LayoutModel(mode=row.mode, rows=row.rows, cols=row.cols, positions={uuid.UUID(k): tuple(v) for k, v in row.positions.items()})
+def _layout_model(row: ClassroomLayout | ClassroomSetLayout, here: set[uuid.UUID]) -> LayoutModel:
+    """The saved plan, without the PCs that left (not in `here`): sent back with them, it would be refused."""
+    return LayoutModel(mode=row.mode, rows=row.rows, cols=row.cols,
+                       positions={uuid.UUID(k): tuple(v) for k, v in row.positions.items() if uuid.UUID(k) in here})
 
 
 @router.get("/rooms/{room_id}", response_model=RoomView)
@@ -356,7 +368,7 @@ async def get_room(room_id: uuid.UUID, ctx: Ctx = Depends(require(VIEW, any_room
     prebuilt = None if not room.layout else LayoutModel(
         mode="grid", rows=room.layout["rows"], cols=room.layout["cols"],
         positions={uuid.UUID(k): tuple(v) for k, v in room.layout["positions"].items() if uuid.UUID(k) in in_room})
-    layout = _layout_model(row) if row is not None else prebuilt or LayoutModel()
+    layout = _layout_model(row, in_room) if row is not None else prebuilt or LayoutModel()
     locked = await _locked(ctx, room.id)
     settings = await ctx.settings("classroom")
     assert isinstance(settings, ClassroomSettings)
@@ -551,6 +563,12 @@ def _buildings(rooms: list[Room]) -> list[uuid.UUID] | None:
     return list({r.building_id: None for r in rooms if r.building_id is not None}) or None
 
 
+async def _set_devices(ctx: Ctx, rooms: list[Room]) -> set[uuid.UUID]:
+    """The PCs of all these rooms."""
+    return set((await ctx.db.execute(select(Device.id).where(Device.org_id == ctx.org_id, Device.room_id.in_([r.id for r in rooms]),
+                                                             Device.agent_id.is_not(None)))).scalars())
+
+
 async def _set_row(ctx: Ctx, key: str) -> ClassroomSetLayout | None:
     return (await ctx.db.execute(ctx.select(ClassroomSetLayout).where(ClassroomSetLayout.key == key))).scalar_one_or_none()
 
@@ -561,7 +579,7 @@ async def get_set_layout(rooms: str = Query(description="2 to 10 room ids, separ
     """The shared seating plan of several rooms shown together (the default one until someone saves it)."""
     found, key = await _set_rooms(ctx, rooms, VIEW)
     row = await _set_row(ctx, key)
-    return SetLayoutView(layout=LayoutModel() if row is None else _layout_model(row),
+    return SetLayoutView(layout=LayoutModel() if row is None else _layout_model(row, await _set_devices(ctx, found)),
                          can_edit=all(ctx.principal.can(EDIT, r.id) for r in found))
 
 
@@ -569,9 +587,7 @@ async def get_set_layout(rooms: str = Query(description="2 to 10 room ids, separ
 async def put_set_layout(body: LayoutModel, rooms: str = Query(description="2 to 10 room ids, separated by commas"),
                          ctx: Ctx = Depends(require(EDIT, any_room=True))):
     found, key = await _set_rooms(ctx, rooms, EDIT)
-    allowed = set((await ctx.db.execute(select(Device.id).where(Device.org_id == ctx.org_id, Device.room_id.in_([r.id for r in found]),
-                                                       Device.agent_id.is_not(None)))).scalars())
-    _check_layout(body, allowed)
+    _check_layout(body, await _set_devices(ctx, found))
     row = await _set_row(ctx, key)
     if row is None:
         row = ClassroomSetLayout(org_id=ctx.org_id, key=key)
@@ -750,33 +766,36 @@ def _v4(text: str | None) -> ipaddress.IPv4Address | None:
 
 
 async def _wake(ctx: Ctx, request: Request, room: Room, chosen: list[Device], exemption: bool) -> ActionOut:
-    """Wake-on-LAN: the PC is off, so the order goes to online PCs on its network (the room's subnets, else the PC's
-    /24) that report "wol"; they broadcast the magic packet. Same-room PCs first, at most WAKE_RELAYS per network."""
+    """Wake-on-LAN: the PC is off, so the order goes to online PCs on its network (the room's subnet its address is in;
+    every subnet of the room when it is in none; without subnets the PC's /24) that report "wol"; they broadcast the
+    magic packet, which stays on their own network. Same-room PCs first, at most WAKE_RELAYS per network."""
+    chosen = [d for d in chosen if d.status == DeviceStatus.ACTIVE]  # never a retired PC
     on = [d for d in chosen if _online(d)]
     off = [d for d in chosen if not _online(d)]
     candidates = [d for d in off if d.mac]
-    room_nets = [n for n in (ipaddress.ip_network(s, strict=False) for s in room.subnets) if n.version == 4]
-    groups: dict[tuple[str, ...], list[Device]] = {}  # network(s) -> the PCs to wake there
+    room_nets = [n for n in (ipaddress.ip_network(s, strict=False) for s in room.subnets) if isinstance(n, ipaddress.IPv4Network)]
+    groups: dict[ipaddress.IPv4Network, list[Device]] = {}  # network -> the PCs to wake there
     for d in candidates:
         ip = _v4(d.last_ip)
-        nets = tuple(str(n) for n in room_nets) or ((str(ipaddress.ip_network(f"{ip}/24", strict=False)),) if ip else ())
-        groups.setdefault(nets, []).append(d)
+        own = [n for n in room_nets if ip is not None and ip in n]
+        for net in own or room_nets or ([ipaddress.IPv4Network(f"{ip}/24", strict=False)] if ip else []):
+            groups.setdefault(net, []).append(d)
     pool = [d for d in (await ctx.db.execute(ctx.select(Device).where(Device.agent_id.is_not(None), Device.last_ip.is_not(None)))).scalars()
             if "wol" in (d.agent_capabilities or []) and _online(d) and not is_staff(d, exemption)]
     pool.sort(key=lambda d: (d.room_id != room.id, d.hostname))
     orders: dict[uuid.UUID, tuple[Device, list[str]]] = {}  # relay -> MACs
-    woken: list[Device] = []
-    for nets, pcs in groups.items():
-        found = [d for d in pool if (ip := _v4(d.last_ip)) is not None and any(ip in ipaddress.ip_network(n) for n in nets)]
-        if not found:
-            continue
-        woken += pcs
+    reached: set[uuid.UUID] = set()
+    for net, pcs in groups.items():
+        found = [d for d in pool if (ip := _v4(d.last_ip)) is not None and ip in net]
         for relay in found[:WAKE_RELAYS]:
-            orders.setdefault(relay.id, (relay, []))[1].extend(d.mac for d in pcs if d.mac)
+            macs = orders.setdefault(relay.id, (relay, []))[1]
+            macs.extend(d.mac for d in pcs if d.mac and d.mac not in macs)
+            reached.update(d.id for d in pcs)
+    woken = [d for d in candidates if d.id in reached]
     out = ActionOut(sent=len(woken), unsupported=len(off) - len(candidates), already_on=len(on),
                     no_relay=len(candidates) - len(woken))
     now = datetime.now(UTC)
-    await ctx.db.execute(delete(ClassroomAction).where(ClassroomAction.expires_at < now))
+    await _purge_actions(ctx, now)
     for relay, macs in orders.values():
         for i in range(0, len(macs), WAKE_MACS):
             ctx.db.add(ClassroomAction(org_id=ctx.org_id, device_id=relay.id, kind="wake", created_by=ctx.principal.id,
@@ -811,7 +830,7 @@ async def run_action(room_id: uuid.UUID, body: ActionIn, request: Request, ctx: 
     out = ActionOut(sent=len(targets), offline=len(able) - len(online), unsupported=len(chosen) - len(able),
                     skipped=len(online) - len(targets))
     now = datetime.now(UTC)
-    await ctx.db.execute(delete(ClassroomAction).where(ClassroomAction.expires_at < now))  # orders nobody took
+    await _purge_actions(ctx, now)
     ctx.db.add_all(ClassroomAction(org_id=ctx.org_id, device_id=d.id, kind=body.kind, created_by=ctx.principal.id,
                                    payload={"url": url, "browser": body.browser} if url else {}, expires_at=now + ACTION_TTL)
                    for d in targets)

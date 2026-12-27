@@ -7,10 +7,10 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from smp.core import db
-from smp.core.models import Device
+from smp.core.models import Device, DeviceStatus
 from smp.modules.classroom.models import ClassroomAction
 from tests.conftest import login_as
 from tests.test_classroom import setup_room
@@ -160,9 +160,30 @@ async def test_expired_actions_are_not_sent_and_are_purged(app, admin, monkeypat
     assert (await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "reboot"})).json()["sent"] == 2
     assert await actions_of(pc1) == []  # already expired: never delivered
     assert await row_count() == 2
+    # kept for a while, so that a late confirmation is refused, not taken for a repeated one
+    await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "reboot"})
+    assert await row_count() == 4
+    async with db.sessionmaker()() as s:
+        await s.execute(update(ClassroomAction).values(expires_at=datetime.now(UTC) - timedelta(minutes=11)))
+        await s.commit()
     monkeypatch.setattr(classroom_api, "ACTION_TTL", timedelta(seconds=120))
     await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "shutdown", "device_ids": [(await device_ids(admin, room))["LabA-PC1"]]})
     assert await row_count() == 1  # the new one; the expired ones went with it
+
+
+async def test_an_expired_action_cannot_be_confirmed(app, admin):
+    """The agent runs an action once its confirmation is taken: one that is over must not be."""
+    room, (pc1,) = await setup_room(app, admin, "Lab A", 1)
+    await new_agents([pc1])
+    await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "shutdown"})
+    got = await actions_of(pc1)
+    assert got
+    async with db.sessionmaker()() as s:
+        row = (await s.execute(select(ClassroomAction))).scalar_one()
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await s.commit()
+    r = await pc1.post(f"{API}/agent/actions/done", {"ids": [got[0]["id"]]})
+    assert r.status_code == 409 and r.json()["code"] == "classroom.action_expired"
 
 
 # --------------------------------------------------------------------------- the room's prebuilt layout
@@ -259,6 +280,16 @@ async def test_set_layout(app, admin):
         assert (await t.put(f"{API}/layouts", params={"rooms": f"{room_a['id']},{room_c['id']}"}, json=body)).status_code == 403
         assert (await t.delete(f"{API}/layouts", params={"rooms": f"{room_a['id']},{room_c['id']}"})).status_code == 403
 
+    # a PC that left the rooms is not in the plan any more, so the plan can be saved again
+    async with db.sessionmaker()() as s:
+        pc = await s.get(Device, uuid.UUID(ids["LabB-PC1"]))
+        assert pc is not None
+        pc.room_id = uuid.UUID(room_c["id"])
+        await s.commit()
+    left = (await admin.get(f"{API}/layouts", params={"rooms": ab})).json()["layout"]
+    assert left["positions"] == {ids["LabA-PC1"]: [0, 0]}
+    assert (await admin.put(f"{API}/layouts", params={"rooms": ab}, json=left)).status_code == 200
+
     # may watch both, may edit only one: can_edit says no, and the writes are refused
     async with login_as(app, admin, "teacher.v", [{"role": "teacher", "room_id": room_a["id"]},
                                                   {"role": "teacher", "room_id": room_b["id"]}]) as t:
@@ -267,7 +298,7 @@ async def test_set_layout(app, admin):
     assert (await admin.delete(f"{API}/layouts", params={"rooms": ab})).status_code == 204
     assert (await admin.get(f"{API}/layouts", params={"rooms": ab})).json()["layout"]["mode"] == "auto"
     actions = [e["action"] for e in (await admin.get("/api/v1/audit", params={"action": "classroom.layout."})).json()]
-    assert sorted(actions) == ["classroom.layout.reset", "classroom.layout.update", "classroom.layout.update"]
+    assert sorted(actions) == ["classroom.layout.reset"] + ["classroom.layout.update"] * 3
 
 
 
@@ -350,6 +381,35 @@ async def test_wake_uses_the_rooms_subnets_and_chunks_macs(app, admin):
     finally:
         classroom_api.WAKE_MACS = old
     assert len(await wake_rows()) == 3  # the first order and two chunks
+
+
+async def test_wake_picks_relays_on_the_sleeping_pcs_own_subnet(app, admin):
+    room, agents = await setup_room(app, admin, "Lab A", 6)
+    assert (await admin.patch(f"/api/v1/rooms/{room['id']}", json={"subnets": ["10.6.1.0/24", "10.6.2.0/24", "10.6.3.0/24"]})).status_code == 200
+    await new_agents(agents[:3], [*NEW, "wol"])
+    await place("LabA-PC1", "10.6.1.1", True)
+    await place("LabA-PC2", "10.6.1.2", True)  # two relays that come first, on another subnet than PC4
+    await place("LabA-PC3", "10.6.2.3", True)
+    await place("LabA-PC4", "10.6.2.4", False)
+    await place("LabA-PC5", "10.6.3.5", False)  # nobody is on in its subnet
+    await place("LabA-PC6", "10.6.3.6", True)
+    r = await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "wake"})
+    assert (r.json()["sent"], r.json()["no_relay"]) == (1, 1)
+    assert [(h, len(m)) for h, m in await wake_rows()] == [("LabA-PC3", 1)]
+
+
+async def test_wake_leaves_retired_pcs_off(app, admin):
+    room, agents = await setup_room(app, admin, "Lab A", 2)
+    await new_agents(agents[:1], [*NEW, "wol"])
+    await place("LabA-PC1", "10.7.0.1", True)
+    await place("LabA-PC2", "10.7.0.2", False)
+    async with db.sessionmaker()() as s:
+        pc = (await s.execute(select(Device).where(Device.hostname == "LabA-PC2"))).scalar_one()
+        pc.status = DeviceStatus.RETIRED
+        await s.commit()
+    r = await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "wake"})
+    assert (r.json()["sent"], r.json()["no_relay"], r.json()["already_on"]) == (0, 0, 1)
+    assert await wake_rows() == []
 
 
 async def test_wake_permission_and_online_pcs(app, admin):

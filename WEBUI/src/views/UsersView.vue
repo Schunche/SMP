@@ -16,6 +16,7 @@ import Pager from '../components/Pager.vue'
 import UserDialog from '../components/UserDialog.vue'
 import { fmtDate, fmtRelative, groupLabels, roleLabel, roleScopeName, ROLES, warningText } from '../format'
 import { locale, t } from '../i18n'
+import { guardLeaving } from '../leaveGuard'
 import { ask, saved as savedToast, toast } from '../notify'
 import { usePageSize } from '../paging'
 import { can, canAnywhere, session } from '../session'
@@ -86,9 +87,10 @@ function togglePage() {
 // New one-time passwords: a confirmation with the count, then one request per person (the
 // server checks each). shortcut: sequential, parallelize if a class of 30 takes too long.
 const otpRun = ref<{ targets: User[]; skipped: number; done: number; running: boolean } | null>(null)
-const sheet = ref<{ rows: { name: string; username: string; otp: string; until: string | null }[]; failed: { name: string; error: string }[] } | null>(null)
+const sheet = ref<{ rows: { name: string; username: string; otp: string; until: string | null }[]; failed: { name: string; error: string }[]; warnings: string[] } | null>(null)
 function bulkOtp() {
-  const targets = [...selected.value.values()].filter((u) => u.can_reset_password)
+  // never yourself: it would end your session in the middle, and the new passwords would be lost
+  const targets = [...selected.value.values()].filter((u) => u.can_reset_password && u.id !== session.me?.id)
   otpRun.value = { targets, skipped: selected.value.size - targets.length, done: 0, running: false }
 }
 async function runOtp() {
@@ -97,6 +99,7 @@ async function runOtp() {
   run.running = true
   const rows: NonNullable<typeof sheet.value>['rows'] = []
   const failed: NonNullable<typeof sheet.value>['failed'] = []
+  const warnings: string[] = []
   let stopped = ''
   for (const u of run.targets) {
     const name = u.display_name || u.username
@@ -107,6 +110,7 @@ async function runOtp() {
     try {
       const r = await api.post<PasswordReset>(`/users/${u.id}/password`, {})
       if (r.one_time_password) rows.push({ name, username: u.username, otp: r.one_time_password, until: r.otp_expires_at ?? null })
+      for (const w of r.warnings ?? []) warnings.push(`${name}: ${warningText(w)}`)
     } catch (e) {
       failed.push({ name, error: errorText(e) })
       if (e instanceof ApiError && e.code === 'directory.unavailable') stopped = errorText(e)
@@ -115,9 +119,11 @@ async function runOtp() {
   }
   otpRun.value = null
   selected.value.clear()
-  sheet.value = { rows, failed }
+  sheet.value = { rows, failed, warnings }
   load()
 }
+// The new passwords are shown only once: leaving the page must not lose them (a sign-out may).
+guardLeaving(() => (otpRun.value?.running ? false : sheet.value?.rows.length ? t('otp.sheet_close') : null))
 
 // Add to a group: the group's members plus the selected ones, in one request.
 // shortcut: a member added by someone else between the GET and the PUT can be lost; add POST /groups/{id}/members/add if this bites.
@@ -414,7 +420,7 @@ function saved() {
     <Pager v-model:offset="offset" v-model:limit="limit" :total="total" />
   </div>
 
-  <Modal v-if="issued" :title="t('users.new_otp')" @close="issued = null">
+  <Modal v-if="issued" :title="t('users.new_otp')" :close-question="t('otp.close')" @close="issued = null">
     <div v-for="(w, i) in issued.warnings" :key="i" class="alert warn">{{ warningText(w) }}</div>
     <OtpDisplay :username="issued.username" :otp="issued.otp" :until="issued.until" />
     <div class="modal-foot">
@@ -448,7 +454,7 @@ function saved() {
       </div>
     </div>
   </Modal>
-  <OtpSheet v-if="sheet" :rows="sheet.rows" :failed="sheet.failed" @close="sheet = null" />
+  <OtpSheet v-if="sheet" :rows="sheet.rows" :failed="sheet.failed" :warnings="sheet.warnings" @close="sheet = null" />
   <ImportDialog v-if="importOpen" :buildings="buildings" @close="importOpen = false" @imported="imported" />
   <UserDialog v-if="dialog" :user="dialog.user" :rooms="rooms" :groups="groups" :buildings="buildings"
     @changed="load"

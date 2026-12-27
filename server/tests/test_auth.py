@@ -310,6 +310,38 @@ async def test_a_login_with_the_old_password_during_a_change_gets_no_session(app
             assert (await login(fresh, "race.u", "Masik-Jelszo-55")).status_code == 200
 
 
+async def test_no_one_time_password_for_yourself(admin):
+    """It would end the session before the password could be read."""
+    me = (await admin.get("/api/v1/auth/me")).json()["id"]
+    r = await admin.post(f"/api/v1/users/{me}/password", json={})
+    assert r.status_code == 400 and r.json()["code"] == "users.cannot_reset_self"
+    assert (await admin.get("/api/v1/auth/me")).status_code == 200
+
+
+async def test_an_admin_reset_during_a_password_change_wins(app, admin, monkeypatch):
+    """Whoever knew the old password must not get past a reset by changing it at the same moment."""
+    from smp.core.api import auth as auth_api
+    from tests.conftest import OWN_PW
+
+    hash_password = auth_api.hash_password_async
+    async with login_as(app, admin, "race.r", [{"role": "teacher"}]) as c:
+        uid = (await c.get("/api/v1/auth/me")).json()["id"]
+        otp = {}
+
+        async def reset_meanwhile(password):
+            hashed = await hash_password(password)
+            otp["new"] = (await admin.post(f"/api/v1/users/{uid}/password", json={})).json()["one_time_password"]
+            return hashed
+
+        monkeypatch.setattr(auth_api, "hash_password_async", reset_meanwhile)
+        r = await c.post("/api/v1/auth/password", json={"current_password": OWN_PW, "new_password": "Masik-Jelszo-55"})
+        assert r.status_code == 409 and r.json()["code"] == "auth.password_changed_meanwhile"
+        assert (await c.get("/api/v1/auth/me")).status_code == 401  # the reset ended the session
+    async with make_client(app) as late:
+        assert (await login(late, "race.r", "Masik-Jelszo-55")).status_code == 401
+        assert (await login(late, "race.r", otp["new"])).status_code == 200
+
+
 # --------------------------------------------------------------------------- SEC-05: streamed upload limit
 
 

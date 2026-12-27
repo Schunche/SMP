@@ -14,6 +14,7 @@
 //! The decisions are plain Rust over `RegOps`; platform/win/registry_values.rs is the registry.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,7 +27,7 @@ use crate::core::state;
 const RECORD_FILE: &str = "registry_values.json";
 /// Longest string we can read back (platform/win/registry.rs reads 2048 UTF-16 units, one for the end).
 const MAX_STRING: usize = 2047;
-const MAX_NAME: usize = 255;
+const MAX_NAME: usize = 255; // UTF-16 units, like the server
 
 /// The data of a value we write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +68,8 @@ impl Found {
 pub trait RegOps: Send {
     fn get(&self, key: &str, name: &str) -> Option<Found>;
     fn set(&self, key: &str, name: &str, data: &Data) -> Result<(), String>;
-    fn delete(&self, key: &str, name: &str);
+    /// A value that isn't there counts as deleted.
+    fn delete(&self, key: &str, name: &str) -> Result<(), String>;
 }
 
 /// One value the server wants.
@@ -86,6 +88,9 @@ struct Entry {
     name: String,
     wrote: Data,
     previous: Option<Data>,
+    /// A change of `wrote` on its way: saved before the write, so a crash in between still leaves the value known as ours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Data>,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -129,7 +134,7 @@ fn parse(section: &Value) -> Option<Vec<Item>> {
         };
         let bad = if item.key.is_empty() {
             Some("no key")
-        } else if item.name.len() > MAX_NAME || item.name.contains('\0') {
+        } else if item.name.encode_utf16().count() > MAX_NAME || item.name.contains('\0') {
             Some("a bad name")
         } else if matches!(&item.data, Data::String(s) if s.encode_utf16().count() > MAX_STRING || s.contains('\0')) {
             Some("a bad text")
@@ -160,13 +165,15 @@ fn save(state_dir: &Path, record: &[Entry]) -> anyhow::Result<()> {
 }
 
 /// Make the registry match `desired`: write what is new or changed, put back what is no longer wanted.
-fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
+/// False: something failed and is worth another try.
+fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) -> bool {
+    let mut done = true;
     let mut record = match load(state_dir) {
         Ok(r) => r,
         Err(e) => {
             // can't tell what was there before: change nothing
             log::warn!("registry: can't read {RECORD_FILE} ({e:#}); leaving the registry alone");
-            return;
+            return false;
         }
     };
     let mut saved = record.clone();
@@ -187,7 +194,7 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
         if wanted(e) {
             return true;
         }
-        if !ops.get(&e.key, &e.name).is_some_and(|f| f.is(&e.wrote)) {
+        if !ops.get(&e.key, &e.name).is_some_and(|f| f.is(&e.wrote) || e.pending.as_ref().is_some_and(|p| f.is(p))) {
             log::info!("registry: {} was changed since; leaving it", label(&e.key, &e.name));
             return false;
         }
@@ -196,13 +203,18 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
                 Ok(()) => log::info!("registry: put the old value back at {}", label(&e.key, &e.name)),
                 Err(err) => {
                     log::warn!("registry: can't put {} back ({err}); will try again", label(&e.key, &e.name));
+                    done = false;
                     return true;
                 }
             },
-            None => {
-                ops.delete(&e.key, &e.name);
-                log::info!("registry: removed {}", label(&e.key, &e.name));
-            }
+            None => match ops.delete(&e.key, &e.name) {
+                Ok(()) => log::info!("registry: removed {}", label(&e.key, &e.name)),
+                Err(err) => {
+                    log::warn!("registry: can't remove {} ({err}); will try again", label(&e.key, &e.name));
+                    done = false;
+                    return true;
+                }
+            },
         }
         false
     });
@@ -215,15 +227,20 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
             log::warn!("registry: {} holds a type SMP can't restore; skipping it", label(&item.key, &item.name));
             continue;
         }
-        match record.iter().find(|e| same(&e.key, &item.key) && same(&e.name, &item.name)) {
+        match record.iter_mut().find(|e| same(&e.key, &item.key) && same(&e.name, &item.name)) {
             None => {
-                record.push(Entry { key: item.key.clone(), name: item.name.clone(), wrote: item.data.clone(), previous: now.and_then(|f| f.to_data()) });
+                record.push(Entry { key: item.key.clone(), name: item.name.clone(), wrote: item.data.clone(), previous: now.and_then(|f| f.to_data()), pending: None });
                 todo.push((item, true));
             }
             Some(e) => {
                 // changed, or recorded but never written (a crash in between: it still holds the old value)
                 let unwritten = now.as_ref().and_then(Found::to_data) == e.previous && !now.as_ref().is_some_and(|f| f.is(&item.data));
-                if e.wrote != item.data || unwritten {
+                if e.wrote != item.data || e.pending.is_some() || unwritten {
+                    // an earlier change that got as far as the registry (its record didn't): that is what we wrote last
+                    if let Some(p) = e.pending.take_if(|p| now.as_ref().is_some_and(|f| f.is(p))) {
+                        e.wrote = p;
+                    }
+                    e.pending = (e.wrote != item.data).then(|| item.data.clone());
                     todo.push((item, false));
                 }
             }
@@ -232,7 +249,7 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
     if record != saved {
         if let Err(e) = save(state_dir, &record) {
             log::warn!("registry: can't save {RECORD_FILE} ({e:#}); writing nothing");
-            return;
+            return false;
         }
         saved = record.clone();
     }
@@ -242,10 +259,12 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
                 log::info!("registry: set {}", label(&item.key, &item.name));
                 if let Some(e) = record.iter_mut().find(|e| same(&e.key, &item.key) && same(&e.name, &item.name)) {
                     e.wrote = item.data.clone();
+                    e.pending = None;
                 }
             }
             Err(err) => {
-                log::warn!("registry: can't write {} ({err})", label(&item.key, &item.name));
+                log::warn!("registry: can't write {} ({err}); will try again", label(&item.key, &item.name));
+                done = false;
                 if new {
                     record.retain(|e| !(same(&e.key, &item.key) && same(&e.name, &item.name)));
                 }
@@ -255,8 +274,10 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
     if record != saved {
         if let Err(e) = save(state_dir, &record) {
             log::warn!("registry: can't save {RECORD_FILE} ({e:#})");
+            done = false;
         }
     }
+    done
 }
 
 /// Put everything back and forget it (the uninstall).
@@ -264,14 +285,24 @@ pub fn restore_all(ops: &dyn RegOps, state_dir: &Path) {
     apply(ops, state_dir, &[]);
 }
 
+/// How long to wait before trying again what failed.
+const RETRY: Duration = Duration::from_secs(600);
+
 pub struct RegistryValues {
     ops: Box<dyn RegOps>,
     state_dir: PathBuf,
+    /// The wanted items, when something failed with them, and when to try again.
+    retry: Option<(Vec<Item>, Instant)>,
 }
 
 impl RegistryValues {
     pub fn new(state_dir: PathBuf, ops: Box<dyn RegOps>) -> Self {
-        Self { ops, state_dir }
+        Self { ops, state_dir, retry: None }
+    }
+
+    fn make(&mut self, items: Vec<Item>) {
+        let done = apply(self.ops.as_ref(), &self.state_dir, &items);
+        self.retry = (!done).then(|| (items, Instant::now() + RETRY));
     }
 }
 
@@ -283,11 +314,20 @@ impl Capability for RegistryValues {
 
     fn apply_config(&mut self, section: Option<&Value>) {
         match section {
-            None => apply(self.ops.as_ref(), &self.state_dir, &[]),
+            None => self.make(vec![]),
             Some(s) => match parse(s) {
-                Some(items) => apply(self.ops.as_ref(), &self.state_dir, &items),
-                None => log::warn!("registry: the section has no list of items; ignoring it"),
+                Some(items) => self.make(items),
+                None => {
+                    log::warn!("registry: the section has no list of items; ignoring it");
+                    self.retry = None; // the policy changed: the old one is not written any more
+                }
             },
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Some((items, _)) = self.retry.take_if(|(_, at)| Instant::now() >= *at) {
+            self.make(items);
         }
     }
 

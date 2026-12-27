@@ -9,6 +9,7 @@ import { api, ApiError, errorText } from './api/client'
 import type { Manifest, Me, PreferencesPatch, UiRoute } from './api/types'
 import { clock, ROLE_TABLE, ROLES, type DateFormat, type RoleName, type TimeFormat } from './format'
 import { locale, tOr } from './i18n'
+import { flushUndo } from './notify'
 
 export const session = reactive({
   me: null as Me | null,
@@ -54,8 +55,13 @@ async function doLoadSession(): Promise<void> {
   }
 }
 
+const FLUSH_LIMIT_MS = 5000
+
 export async function logout(): Promise<void> {
-  await flushPreferences() // e.g. a language picked just before logging out
+  // Deletes still in their Undo time, and e.g. a language just picked: after the sign-out the server would refuse them.
+  // Not for ever: a server that doesn't answer must not keep the user signed in.
+  const unsent = Promise.all([flushUndo(), flushPreferences()])
+  await Promise.race([unsent, new Promise((r) => window.setTimeout(r, FLUSH_LIMIT_MS))])
   try {
     await api.post('/auth/logout')
   } catch {
