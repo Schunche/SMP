@@ -69,6 +69,7 @@ jobs:
       - run: samba-dc/tests/${{ matrix.script }}.sh ${{ matrix.parts }}
         env:
           SMP_TEST_IMAGE: smp-samba-dc
+          SMP_TEST_VOLUMES_DIR: /dev/shm
 
   # each script as one whole run on one domain, with every interval as shipped (ten minutes), not on pull requests
   whole:

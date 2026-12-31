@@ -110,8 +110,17 @@ dc_security=(--init --dns 127.0.0.1 --security-opt no-new-privileges:true --cap-
     --cap-add NET_ADMIN --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER
     --cap-add SETUID --cap-add SETGID --cap-add NET_BIND_SERVICE)
 
+# SMP_TEST_VOLUMES_DIR: a folder to keep the volumes in, one in memory (CI: Samba waits for the disk after every write
+# to its databases). They are root's files: they stay there after the run.
 volume() {  # volume NAME: this run's volume NAME (made on first use), printed as its full name
-    docker volume inspect "$run-$1" >/dev/null 2>&1 || docker volume create --label "$label" "$run-$1" >/dev/null
+    local opts=()
+    if ! docker volume inspect "$run-$1" >/dev/null 2>&1; then
+        if [ -n "${SMP_TEST_VOLUMES_DIR:-}" ]; then
+            mkdir -p "$SMP_TEST_VOLUMES_DIR/$run-$1"
+            opts=(--opt type=none --opt o=bind --opt "device=$SMP_TEST_VOLUMES_DIR/$run-$1")
+        fi
+        docker volume create --label "$label" "${opts[@]}" "$run-$1" >/dev/null
+    fi
     printf '%s' "$run-$1"
 }
 
